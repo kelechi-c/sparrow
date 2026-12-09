@@ -189,8 +189,17 @@ class Jobs:
         image, stats = e.generate(**p, on_progress=on_progress, stop=lambda: job["cancel"])
         p.pop("images")
         log(json.dumps({"job": job["id"], "size": [p["width"], p["height"]], "steps": p["steps"], **stats}))
-        self.finish(job, "completed", result={"output_format": "png", "images": [
-            {"index": 0, "b64_json": png(image), "generation_info": {"seed": p["seed"], **stats}}]})
+
+        def finalize():
+            try:
+                self.finish(job, "completed", result={"output_format": "png", "images": [
+                    {"index": 0, "b64_json": png(image), "generation_info": {"seed": p["seed"], **stats}}]})
+            except Exception as exc:
+                traceback.print_exc()
+                self.finish(job, "failed", error={"code": "generation_failed", "message": f"{type(exc).__name__}: {exc}"[:500]})
+
+        # Overlap CPU PNG encoding with engine release / next queued job
+        threading.Thread(target=finalize, daemon=True).start()
 
 
 def parse(body):

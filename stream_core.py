@@ -370,7 +370,20 @@ class Streamer:
         for slot in self.slots:
             slot_free.put((slot, init_evt))
         gpu_ready = queue.Queue()
+        ram_sizes = [g.staging_size for g, mode in disk_jobs if mode == "ram_cache"]
+        ram_bufs = queue.Queue()
         quit_ = threading.Event()
+
+        def ram_allocator():
+            # Allocate & pin RAM-cache buffers in parallel with NVMe reads (~150 ms/block hidden)
+            for sz in ram_sizes:
+                if quit_.is_set():
+                    return
+                try:
+                    buf = torch.empty(sz, dtype=torch.uint8, pin_memory=True)
+                except (RuntimeError, MemoryError):
+                    buf = None
+                ram_bufs.put(buf)
 
         def put_disk(item):
             while not quit_.is_set():
@@ -387,10 +400,12 @@ class Streamer:
                     if quit_.is_set():
                         return
                     if mode == "ram_cache":
-                        try:
-                            buf = torch.empty(group.staging_size, dtype=torch.uint8, pin_memory=True)
+                        buf = ram_bufs.get()
+                        if quit_.is_set():
+                            return
+                        if buf is not None:
                             is_staging = False
-                        except (RuntimeError, MemoryError):
+                        else:
                             if not self.staging:
                                 self._ensure_buffers(need_slots=False, need_staging=True)
                                 for entry in self.staging:
@@ -449,8 +464,11 @@ class Streamer:
             except BaseException as e:
                 gpu_ready.put((None, e))
 
+        t_ram = threading.Thread(target=ram_allocator, daemon=True) if ram_sizes else None
         t_disk = threading.Thread(target=disk_reader, daemon=True) if disk_jobs else None
         t_h2d = threading.Thread(target=h2d_uploader, daemon=True)
+        if t_ram is not None:
+            t_ram.start()
         if t_disk is not None:
             t_disk.start()
         t_h2d.start()
@@ -487,6 +505,9 @@ class Streamer:
                 disk_q.put_nowait((None, None))
             except queue.Full:
                 pass
+            ram_bufs.put(None)
+            if t_ram is not None:
+                t_ram.join()
             if t_disk is not None:
                 t_disk.join()
             t_h2d.join()

@@ -19,6 +19,8 @@ import os
 # cuBLAS workspaces) still sit in; without it ~0.9 GB stays reserved between jobs. Must be set
 # before CUDA initialises.
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+import ctypes
+import gc
 import json
 import math
 import os
@@ -81,6 +83,14 @@ VAE_TILES = (512, 384, 256)              # tile sizes to try, largest first (str
 
 def log(*a):
     print(*a, flush=True)
+
+
+def _trim_host_ram():
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except OSError:
+        pass
 
 
 def mem_available():
@@ -253,8 +263,10 @@ class Engine:
         blk_staging = self.blocks[0].staging_size
         already_ram = (sum(g.cached.nbytes for g in self.blocks if g.cached is not None) +
                        sum(g.cached.nbytes for g in self.te_groups if g.cached is not None))
+        _trim_host_ram()
         avail = mem_available() + already_ram
-        ram_reserve = int(1.75 * GIB)
+        # Direct BF16 VAE load needs ~0.65 GiB when not yet loaded; if already on CPU, decode moves it to GPU.
+        ram_reserve = int((1.0 if self.vae is not None else 1.35) * GIB)
         if o.ram_cache == "on":
             ram_blocks = non_res
         elif o.ram_cache == "off" or non_res == 0:
@@ -390,7 +402,31 @@ class Engine:
 
     def _vae(self):
         if self.vae is None:
-            self.vae = AutoencoderKLQwenImage21.from_pretrained(self.root / "vae", torch_dtype=DT).eval()
+            vae_dir = self.root / "vae"
+            sf = vae_dir / "diffusion_pytorch_model.safetensors"
+            if sf.exists():
+                from safetensors import safe_open
+                vcfg = AutoencoderKLQwenImage21.load_config(vae_dir)
+                with init_empty_weights(include_buffers=False):
+                    vae = AutoencoderKLQwenImage21.from_config(vcfg).eval()
+                # Stream tensors directly to GPU BF16 when VRAM allows, avoiding a 644 MB CPU copy
+                torch.cuda.empty_cache()
+                free_vram, _ = torch.cuda.mem_get_info()
+                dst = DEV if free_vram > 900 << 20 else "cpu"
+                with safe_open(str(sf), framework="pt", device="cpu") as f:
+                    state = {k: f.get_tensor(k).to(dst, DT) for k in f.keys()}
+                vae.load_state_dict(state, assign=True)
+                try:
+                    fd = os.open(sf, os.O_RDONLY)
+                    try:
+                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    finally:
+                        os.close(fd)
+                except (OSError, AttributeError):
+                    pass
+                self.vae = vae
+            else:
+                self.vae = AutoencoderKLQwenImage21.from_pretrained(vae_dir, torch_dtype=DT).eval()
         return self.vae.to(DEV)
 
     # ------------------------------------------------------------------ lora
