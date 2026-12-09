@@ -14,6 +14,8 @@ Sparrow runs **Qwen-Image-2.1** (7B DiT + Qwen3-VL-8B text encoder, ~33 GB of we
 
 Vanilla on A10G uses stock `QwenImage21Pipeline` with `enable_model_cpu_offload()` because 33 GB of BF16 weights do not fit in 24 GB. See [docs/DESIGN.md](docs/DESIGN.md) for the full benchmark tables and breakdown.
 
+![Sparrow vs. others: GPU memory against latency (BF16)](assets/tradeoff.png)
+
 ## Quick start
 
 ### Requirements and install
