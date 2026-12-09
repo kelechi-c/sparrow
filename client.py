@@ -1,11 +1,11 @@
 """Minimal Sparrow client: python client.py "prompt" out.png [--width 1024 --height 1024 --steps 40 --seed 1 --cfg 1]
     [--ref style.png --ref-size 512] [--init source.png] [--lora NAME --lora-scale 1.0]
-Server URL from SPARROW_URL (default http://100.110.136.1:7860), key from SPARROW_KEY or --key-file."""
+Server URL from SPARROW_URL (default http://localhost:7860), key from SPARROW_KEY or --key-file."""
 import argparse, base64, json, os, sys, time, urllib.request
 
 p = argparse.ArgumentParser()
 p.add_argument("prompt"); p.add_argument("out")
-p.add_argument("--url", default=os.environ.get("SPARROW_URL", "http://100.110.136.1:7860"))
+p.add_argument("--url", default=os.environ.get("SPARROW_URL", "http://localhost:7860"))
 p.add_argument("--key-file"); p.add_argument("--negative", default="")
 for n, d in (("width", 1024), ("height", 1024), ("steps", 40), ("seed", -1)):
     p.add_argument("--" + n, type=int, default=d)
