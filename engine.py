@@ -171,8 +171,9 @@ class Engine:
         for i, layer in enumerate(lm.layers):
             self.te_groups.append(self.te_shards.group(layer, f"model.language_model.layers.{i}."))
             lm.layers[i] = Streamed(layer)
-        self.visual_names = [n for n, _ in vl.visual.named_parameters()]
-        self.visual_bytes = sum(math.prod(self.te_shards.where["model.visual." + n][3]) * 2 for n in self.visual_names)
+        self.visual_group = self.te_shards.group(vl.visual, "model.visual.")
+        self.visual_bytes = self.visual_group.size
+        self._visual_buf = None
         self.vl = vl
         self.img_token_id = vl_cfg.image_token_id
         self.te_streamer = Streamer(self.te_groups, slots=max(2, self.opt.slots))
@@ -205,6 +206,7 @@ class Engine:
         self.image_processor = VaeImageProcessor(vae_scale_factor=VAE_SCALE, vae_latent_channels=64)
         self.vae = None
         self.embeds = {}
+        self.ref_latents = {}
         self.lora_hooks, self.lora_tensors, self.lora_name, self.lora_scale = [], [], None, 1.0
         self.plan = None
         self.block_bytes = self.blocks[0].size
@@ -309,15 +311,15 @@ class Engine:
     # ------------------------------------------------------------------ text
 
     def _visual(self, device):
-        """Load the 0.6 GB vision tower (only needed for condition images), or drop it again."""
-        for name in self.visual_names:
-            owner, _, leaf = name.rpartition(".")
-            m = self.vl.visual.get_submodule(owner) if owner else self.vl.visual
-            if device == "meta":
-                t = torch.empty(m._parameters[leaf].shape, dtype=DT, device="meta")
-            else:
-                t = self.te_shards.read_tensor("model.visual." + name, device)
-            m._parameters[leaf] = torch.nn.Parameter(t, requires_grad=False)
+        """Load the 1.15 GB vision tower via O_DIRECT (only needed for condition images), or drop it."""
+        if device == "meta":
+            if self._visual_buf is not None:
+                self.visual_group.unbind()
+                self._visual_buf = None
+            return
+        if self._visual_buf is None:
+            self._visual_buf = self.visual_group.load_to_gpu(self.te_streamer.pool, self.te_streamer.copy_stream)
+            self.visual_group.bind(self._visual_buf)
 
     @torch.inference_mode()
     def encode(self, prompt, images=(), stop=lambda: False):
@@ -326,7 +328,8 @@ class Engine:
         images = [flatten_rgb(im) for im in images]
         key = (prompt, tuple(image_key(im) for im in images))
         if key in self.embeds:
-            return self.embeds[key]
+            emb, slots = self.embeds[key]
+            return emb.to(DEV), slots.to(DEV)
         kw = {"images": images} if images else {}
         inputs = self.processor(text=[template(prompt, len(images))], padding=True, padding_side="left",
                                 return_tensors="pt", **kw).to(DEV)
@@ -335,39 +338,54 @@ class Engine:
             args.update(pixel_values=inputs.pixel_values, image_grid_thw=inputs.image_grid_thw)
         if "mm_token_type_ids" in inputs:
             args["mm_token_type_ids"] = inputs.mm_token_type_ids
-        feed = self.te_streamer.run(self.te_groups, stop)
-        for layer in self.vl.language_model.layers:
-            layer.feed = feed
+        feed = None
         try:
+            # Load the vision tower BEFORE starting TE streaming so the two don't contend on the NVMe,
+            # then let TE streaming prefetch the first language layers while the vision tower computes.
             if images:
                 self._visual(DEV)
+            feed = self.te_streamer.run(self.te_groups, stop)
+            for layer in self.vl.language_model.layers:
+                layer.feed = feed
             out = self.vl(**args).last_hidden_state
         finally:
-            feed.close()
+            if feed is not None:
+                feed.close()
             self.te_streamer.free_slots()
             torch.accelerator.empty_host_cache()
             if images:
                 self._visual("meta")
         emb = out[0, self.drop_idx:].clone()
         slots = inputs.input_ids[0, self.drop_idx:] == self.img_token_id
-        if len(self.embeds) > 16:
+        if len(self.embeds) >= 16:
             self.embeds.pop(next(iter(self.embeds)))
-        self.embeds[key] = (emb, slots)
+        self.embeds[key] = (emb.cpu(), slots.cpu())
         return emb, slots
 
     @torch.inference_mode()
     def encode_images(self, images):
         """Condition images -> packed, normalised VAE latents (1, sum h*w, 64), as the pipeline's prepare_latents."""
-        vae = self._vae()
+        rgbas = [im.convert("RGBA") for im in images]  # the VAE reads all four channels
+        keys = [image_key(im) for im in rgbas]
+        vae = None
+        mean = std = None
         out = []
-        for im in images:
-            im = im.convert("RGBA")  # the VAE reads all four channels
+        for im, key in zip(rgbas, keys):
+            if key in self.ref_latents:
+                out.append(self.ref_latents[key].to(DEV))
+                continue
+            if vae is None:
+                vae = self._vae()
+                mean = torch.tensor(vae.config.latents_mean).view(1, 64, 1, 1, 1).to(DEV, DT)
+                std = torch.tensor(vae.config.latents_std).view(1, 64, 1, 1, 1).to(DEV, DT)
             x = self.image_processor.preprocess(im, width=im.width, height=im.height).unsqueeze(2).to(DEV, DT)
             z = vae.encode(x).latent_dist.mode()
-            mean = torch.tensor(vae.config.latents_mean).view(1, 64, 1, 1, 1).to(DEV, z.dtype)
-            std = torch.tensor(vae.config.latents_std).view(1, 64, 1, 1, 1).to(DEV, z.dtype)
-            z = (z - mean) / std
-            out.append(z.view(1, 64, -1).transpose(1, 2))
+            z = (z - mean.to(z.dtype)) / std.to(z.dtype)
+            packed = z.view(1, 64, -1).transpose(1, 2)
+            if len(self.ref_latents) >= 16:
+                self.ref_latents.pop(next(iter(self.ref_latents)))
+            self.ref_latents[key] = packed.cpu()
+            out.append(packed)
         return torch.cat(out, dim=1)
 
     def _vae(self):
@@ -538,7 +556,8 @@ class Engine:
             refs, ref_shapes = None, [(im.height // VAE_SCALE, im.width // VAE_SCALE) for im in images]
             if images:
                 refs = self.encode_images(images)
-                self.vae.to("cpu")
+                if self.vae is not None:
+                    self.vae.to("cpu")
                 torch.cuda.empty_cache()
             prefix = max(c[0].shape[0] for c in conds) + sum(h * w for h, w in ref_shapes) * 3 // 4
             plan = self.make_plan(self.h16 * self.w16 + prefix, prefix)
@@ -578,7 +597,6 @@ class Engine:
         """Give back GPU memory and pinned RAM between jobs (the next job re-pins, a few seconds)."""
         torch.cuda.synchronize()
         self._small_to("cpu")
-        self.embeds.clear()
         for s in (self.dit_streamer, self.te_streamer):
             s.unpin_all()
             s.free_slots()

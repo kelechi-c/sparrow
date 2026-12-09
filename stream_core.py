@@ -131,10 +131,8 @@ class Group:
         self.module = module
         self.cached = None  # pinned RAM copy of the staging bytes, if RAM caching is on
 
-    def read(self, pool, staging):
-        """Fill a pinned buffer from disk."""
-        view = memoryview(staging.numpy())
-        chunks = self.chunks
+    @staticmethod
+    def _read_chunks(pool, view, chunks):
         n = len(chunks)
         cursor = itertools.count()
 
@@ -152,6 +150,48 @@ class Group:
             futs = [pool.submit(worker) for _ in range(workers)]
             for f in futs:
                 f.result()
+
+    def read(self, pool, staging):
+        """Fill a pinned buffer from disk."""
+        self._read_chunks(pool, memoryview(staging.numpy()), self.chunks)
+
+    @torch.inference_mode()
+    def load_to_gpu(self, pool, copy_stream, window=64 << 20):
+        """Stream this group straight from disk into a new GPU buffer using two small pinned
+        windows (O_DIRECT + overlapped H2D), avoiding a full-group staging allocation."""
+        gpu = torch.empty(self.size, dtype=torch.uint8, device=DEV)
+        init_evt = torch.cuda.current_stream().record_event()
+        win = page_up(min(window, max(r[3] for r in self.reads)))
+        bufs = [torch.empty(win, dtype=torch.uint8, pin_memory=True) for _ in range(2)]
+        views = [memoryview(b.numpy()) for b in bufs]
+        evts = [None, None]
+        idx = 0
+        with torch.cuda.stream(copy_stream):
+            copy_stream.wait_event(init_evt)
+        try:
+            for fd, first, at, total in self.reads:
+                for pos in range(0, total, win):
+                    w_need = min(win, total - pos)
+                    if evts[idx] is not None:
+                        evts[idx].synchronize()
+                    chunks = [
+                        (fd, first + pos + c, c, min(CHUNK, w_need - c), page_up(min(CHUNK, w_need - c)))
+                        for c in range(0, w_need, CHUNK)
+                    ]
+                    self._read_chunks(pool, views[idx], chunks)
+                    w0, w1 = at + pos, at + pos + w_need
+                    with torch.cuda.stream(copy_stream):
+                        for s, d, n in self.copies:
+                            lo, hi = max(s, w0), min(s + n, w1)
+                            if lo < hi:
+                                gpu[d + (lo - s):d + (hi - s)].copy_(bufs[idx][lo - w0:hi - w0], non_blocking=True)
+                        evts[idx] = copy_stream.record_event()
+                    idx ^= 1
+        finally:
+            copy_stream.synchronize()
+        del views, bufs
+        torch.accelerator.empty_host_cache()
+        return gpu
 
     def bind(self, gpu):
         for owner, leaf, at, size, shape in self.params:
