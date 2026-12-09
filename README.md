@@ -88,6 +88,28 @@ How to read these numbers:
 - **Idle footprint between jobs:** ~113 MiB, just the CUDA context. This uses `expandable_segments`, plus clearing the cuBLAS workspaces. Without them, about 0.9 GB stayed reserved, pinned by small long-lived tensors in slot-sized segments.
 - **Text encoding:** ≈4.0 s per cold prompt with the encoder streamed (≈6.0 s with a 512² reference image + VAE encode). Prompt embeddings and ref-image VAE latents are cached in CPU RAM (0 bytes VRAM) across `release()`, cutting repeated prompts to ≈0.2 s.
 
+## Measured on a Modal A10G (24 GB) vs stock diffusers
+
+`modal run bench_modal.py`: one container (A10G, 64 GB RAM), weights copied to local disk, 20 steps,
+CFG 1, seed 0, same prompt. Vanilla is the stock `QwenImage21Pipeline` with `enable_model_cpu_offload()`
+(33 GB of bf16 weights do not fit in 24 GB). Sparrow's planner keeps all 32 DiT blocks resident and
+streams the text encoder. Each size was run twice in a row; the table shows the second run.
+
+| | vanilla 512² | Sparrow 512² | vanilla 1024² | Sparrow 1024² |
+|---|---:|---:|---:|---:|
+| end to end | 18.6 s | 5.9 s (8.0 s first call) | 35.9 s | 24.0 s |
+| per step | 0.27 s | 0.27 s | 1.14 s | 1.14 s |
+| before sampling (text encode + offload moves) | 8.8 s | 0.2 s (1.3 s uncached) | 8.2 s | 0.2 s (cached) |
+| after sampling (decode + offload moves) | 4.4 s | 0.2 s | 4.9 s | 1.0 s |
+| peak VRAM reserved | 16.5 GiB | 15.9 GiB | 16.5 GiB | 21.5 GiB |
+
+Per-step time is identical: the denoiser is compute-bound once resident. Sparrow's gain is everything around it:
+model CPU offload moves the 16 GB text encoder and the DiT across PCIe on every call, while Sparrow streams the
+text encoder layer by layer (and caches the prompt embedding) and never evicts the DiT. "Cached" means the
+same prompt was encoded earlier in the process; an uncached encode costs about 1.1 s more. Outputs: 512² is
+pixel-identical to vanilla; at 1024² 0.67 % of pixels differ by at most 2/255 (not yet traced; latents are
+bit-exact in `test_equivalence.py`, so the decode path is the likely source).
+
 ## Correctness
 
 `test_equivalence.py` builds a tiny random Qwen-Image-2.1, using the real tokenizer, processor, scheduler and VAE config with 2 DiT blocks and 3 text-encoder layers, and compares Sparrow with the stock `QwenImage21Pipeline` on CUDA. On 2026-12-09, **28 of 28 configurations were bit-exact** (max abs diff 0) for both prompt embeddings and final latents. The configurations covered:
