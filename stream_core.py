@@ -14,6 +14,7 @@ import os
 # before CUDA initialises.
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import collections
+import itertools
 import json
 import os
 import queue
@@ -28,8 +29,8 @@ import torch
 DEV, DT = "cuda", torch.bfloat16
 PAGE = 4096
 ALIGN = 512        # PyTorch's CUDA allocator aligns to this too
-CHUNK = 8 << 20
-READERS = 2        # Victoria's SSD: 1 thread 3.7 GB/s, 2 threads 5.1, 4+ 2.5
+CHUNK = 1 << 20    # 1 MiB keeps NVMe queue full without hitting max_sectors_kb/kyber stalls
+READERS = 3        # Victoria's NVMe + concurrent H2D: 3x1MiB = 4.44 GB/s vs 2x8MiB = 3.69 GB/s
 
 
 class Cancelled(Exception):
@@ -122,25 +123,35 @@ class Group:
                     self.params.append((module.get_submodule(owner), leaf, self.size, size, shape))
                     self.size += size
                 self.staging_size += page_up(end - first)
+        self.chunks = [
+            (fd, first + pos, at + pos, min(CHUNK, total - pos), page_up(min(CHUNK, total - pos)))
+            for fd, first, at, total in self.reads
+            for pos in range(0, total, CHUNK)
+        ]
         self.module = module
         self.cached = None  # pinned RAM copy of the staging bytes, if RAM caching is on
 
     def read(self, pool, staging):
         """Fill a pinned buffer from disk."""
         view = memoryview(staging.numpy())
+        chunks = self.chunks
+        n = len(chunks)
+        cursor = itertools.count()
 
-        def part(job):
-            fd, file_pos, buf_pos, need, length = job
-            got = os.preadv(fd, [view[buf_pos:buf_pos + length]], file_pos)
-            if got < need:  # only the last page of a file may come back short
-                raise OSError(f"short read: {got} of {need} bytes at {file_pos}")
+        def worker():
+            while (i := next(cursor)) < n:
+                fd, file_pos, buf_pos, need, length = chunks[i]
+                got = os.preadv(fd, [view[buf_pos:buf_pos + length]], file_pos)
+                if got < need:  # only the last page of a file may come back short
+                    raise OSError(f"short read: {got} of {need} bytes at {file_pos}")
 
-        jobs = []
-        for fd, first, at, total in self.reads:
-            for pos in range(0, total, CHUNK):
-                need = min(CHUNK, total - pos)
-                jobs.append((fd, first + pos, at + pos, need, page_up(need)))
-        list(pool.map(part, jobs))
+        workers = min(READERS, n)
+        if workers <= 1:
+            worker()
+        else:
+            futs = [pool.submit(worker) for _ in range(workers)]
+            for f in futs:
+                f.result()
 
     def bind(self, gpu):
         for owner, leaf, at, size, shape in self.params:
