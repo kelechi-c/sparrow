@@ -33,7 +33,8 @@ import torch
 from diffusers import AutoencoderKLQwenImage21, FlowMatchEulerDiscreteScheduler, QwenImage21Transformer2DModel
 from diffusers.image_processor import VaeImageProcessor
 from diffusers.models.transformers.transformer_qwenimage21 import (
-    QwenImage21KVCache, QwenImage21Rope, QwenImage21TemporalTimesteps, _qwenimage21_prefix_segments)
+    QwenImage21KVCache, QwenImage21KVLayerCache, QwenImage21Rope, QwenImage21TemporalTimesteps,
+    _qwenimage21_prefix_segments)
 from diffusers.pipelines.qwenimage21.pipeline_qwenimage21 import calculate_shift, retrieve_timesteps
 from diffusers.utils.torch_utils import randn_tensor
 from transformers import AutoConfig, AutoProcessor
@@ -134,6 +135,7 @@ class Options:
     ram_cache: str = "auto"             # "on" | "off" | "auto": keep streamed weights in pinned RAM
     vae_tiling: str = "auto"            # "on" | "off" | "auto" (try untiled, fall back to tiled on OOM)
     reserve_gib: float = RESERVE / GIB
+    compile: bool = False               # opt-in torch.compile on DiT blocks (faster at 1024+, not bit-exact)
 
 
 @dataclass
@@ -219,6 +221,7 @@ class Engine:
         self.ref_latents = {}
         self.lora_hooks, self.lora_tensors, self.lora_name, self.lora_scale = [], [], None, 1.0
         self.plan = None
+        self._compiled_block = None
         self.block_bytes = self.blocks[0].size
         self.te_layer_bytes = self.te_groups[0].size
 
@@ -242,6 +245,8 @@ class Engine:
         reserve = int(o.reserve_gib * GIB)
         lora_bytes = sum(t.nbytes for t in self.lora_tensors)
         act = tokens * ACT_PER_TOKEN + prefix_tokens * KV_PER_PREFIX_TOKEN
+        if o.compile and not self.lora_hooks:
+            act += 650 << 20  # Inductor workspace headroom on tight VRAM
         n = len(self.blocks)
         room = budget - reserve - self.small_bytes - lora_bytes - act
         if o.resident_blocks is not None:
@@ -468,6 +473,34 @@ class Engine:
 
     # ------------------------------------------------------------------ sampling
 
+    def _block_runner(self):
+        """Return a single-graph torch.compile runner shared across all 32 DiT blocks on cached
+        decode steps, so all blocks reuse one compilation."""
+        if self._compiled_block is None:
+            from torch.func import functional_call
+            template_blk = self.blocks[0].module
+
+            def block_fn(params, hidden_states, modulation, rotary_emb, target_token_mask, cached_k, cached_v):
+                lc = QwenImage21KVLayerCache()
+                lc.store(cached_k, cached_v)
+                return functional_call(
+                    template_blk, params, (),
+                    {"hidden_states": hidden_states, "modulation": modulation, "rotary_emb": rotary_emb,
+                     "target_token_mask": target_token_mask, "layer_cache": lc, "kv_cache_mode": "cached"})
+
+            self._compiled_block = torch.compile(block_fn, mode="default", dynamic=True)
+        fn = self._compiled_block
+
+        def run(inner, *args, **kwargs):
+            if (not args and kwargs.get("kv_cache_mode") == "cached"
+                    and kwargs.get("attention_mask") is None and kwargs.get("layer_cache") is not None):
+                ck, cv = kwargs["layer_cache"].get()
+                return fn(dict(inner.named_parameters()), kwargs["hidden_states"], kwargs["modulation"],
+                          kwargs["rotary_emb"], kwargs["target_token_mask"], ck, cv)
+            return inner(*args, **kwargs)
+
+        return run
+
     def _dit_cfg_step(self, x, timestep, branches, img_shapes, kv_mode, target_len):
         """Run all CFG branches through each streamed block while its weights are bound, halving
         disk reads compared to calling self.dit() once per branch. Bit-identical to sequential calls."""
@@ -507,10 +540,16 @@ class Engine:
                 raise RuntimeError("streaming order is out of step with the model's forward")
             for st in states:
                 layer_cache = st[3].get_layer(idx) if st[3] is not None else None
-                st[0] = block.inner(
-                    hidden_states=st[0], modulation=modulation, rotary_emb=st[1],
-                    attention_mask=None, target_token_mask=st[2], layer_cache=layer_cache,
-                    kv_cache_mode=kv_mode, cache_write_slice=st[4], segments=st[5], key_valid=None)
+                if block.runner is not None:
+                    st[0] = block.runner(
+                        block.inner, hidden_states=st[0], modulation=modulation, rotary_emb=st[1],
+                        attention_mask=None, target_token_mask=st[2], layer_cache=layer_cache,
+                        kv_cache_mode=kv_mode, cache_write_slice=st[4], segments=st[5], key_valid=None)
+                else:
+                    st[0] = block.inner(
+                        hidden_states=st[0], modulation=modulation, rotary_emb=st[1],
+                        attention_mask=None, target_token_mask=st[2], layer_cache=layer_cache,
+                        kv_cache_mode=kv_mode, cache_write_slice=st[4], segments=st[5], key_valid=None)
         return [dit.proj_out(dit.norm_out(st[0], temb, st[2]))[:, -target_len:] for st in states]
 
     @torch.inference_mode()
@@ -535,8 +574,10 @@ class Engine:
         s.read_s = s.wait_s = 0.0
         s.bytes_read = 0
         feed = s.run(order, stop)
+        runner = self._block_runner() if (self.opt.compile and not self.lora_hooks) else None
         for b in self.dit.transformer_blocks:
             b.feed = feed
+            b.runner = runner
         started = time.perf_counter()
         try:
             for i, t in enumerate(timesteps):
@@ -555,6 +596,8 @@ class Engine:
                 latents = sc.step(pred, t, latents, return_dict=False)[0]
                 on_step(i + 1, steps)
         finally:
+            for b in self.dit.transformer_blocks:
+                b.runner = None
             feed.close()
             s.free_slots()
             torch.accelerator.empty_host_cache()
@@ -705,12 +748,14 @@ def add_options(p):
                    help="keep streamed weights in pinned host RAM instead of re-reading the disk")
     p.add_argument("--vae-tiling", choices=("auto", "on", "off"), default="auto")
     p.add_argument("--reserve", type=float, default=RESERVE / GIB, help="GiB of VRAM headroom the planner leaves free")
+    p.add_argument("--compile", action="store_true",
+                   help="torch.compile DiT blocks (faster at compute-bound sizes like 1024+, not bit-exact)")
 
 
 def options_from(a):
     return Options(vram=None if a.vram == "auto" else float(a.vram), resident_blocks=a.resident_blocks,
                    text_encoder=a.text_encoder, slots=max(2, a.slots), ram_cache=a.ram_cache,
-                   vae_tiling=a.vae_tiling, reserve_gib=a.reserve)
+                   vae_tiling=a.vae_tiling, reserve_gib=a.reserve, compile=a.compile)
 
 
 if __name__ == "__main__":

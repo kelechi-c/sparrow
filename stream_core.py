@@ -534,6 +534,7 @@ class Streamed(torch.nn.Module):
         super().__init__()
         self.inner = inner
         self.feed = None
+        self.runner = None
 
     def __getattr__(self, name):
         try:
@@ -545,4 +546,6 @@ class Streamed(torch.nn.Module):
         group = next(self.feed)
         if group.module is not self.inner:
             raise RuntimeError("streaming order is out of step with the model's forward")
+        if self.runner is not None:
+            return self.runner(self.inner, *args, **kwargs)
         return self.inner(*args, **kwargs)
