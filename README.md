@@ -1,0 +1,133 @@
+# Sparrow
+
+Sparrow runs **Qwen-Image-2.1** (7B DiT + Qwen3-VL-8B text encoder, ~33 GB of weights) entirely in **BF16** on GPUs far smaller than the model. On the reference box, Victoria, that's a 6 GB laptop RTX 3050 with 7.5 GB of system RAM. It has no quantisation and no model surgery, and its output is **bit-identical** to the stock diffusers `QwenImage21Pipeline`.
+
+It also serves Chameleon, the Qwen-Image-2.1 style-reference LoRA [`tensorkelechi/qwen-image-2.1-styleref-lora`](https://huggingface.co/tensorkelechi/qwen-image-2.1-styleref-lora): condition images and a LoRA, through the same streaming path.
+
+- `engine.py`: the engine and a one-shot CLI.
+- `stream_core.py`: disk-to-GPU weight streaming.
+- `server.py`: an async HTTP job server with the sd-server/zimage-ui API.
+- `client.py`: a minimal client.
+- `test_equivalence.py`: a bit-exactness test against diffusers.
+
+## How it works
+
+The model code is the stock one: `QwenImage21Transformer2DModel.forward` and transformers' `Qwen3VLModel.forward` run unchanged. Sparrow swaps the 32 DiT blocks and the 36 text-encoder layers for `Streamed` stand-ins. Before each call, a stand-in pulls its block's weights from a `Streamer` and binds them as parameter views into a GPU buffer, so only the *source* of the weights changes.
+
+- **Weight sources**, per block:
+  - **resident:** pinned on the GPU for good;
+  - **streamed from disk:** `O_DIRECT` page-aligned `preadv` straight from the safetensors shards into a pinned staging buffer, with no page cache, so it works with 7 GB of RAM;
+  - **streamed from a pinned-RAM cache:** when the machine has the RAM.
+- **Overlap:** a loader thread reads block *i+2* while block *i+1*'s host-to-device copy runs on a side CUDA stream and block *i* computes. Three GPU slots and two pinned staging buffers are reused through CUDA events.
+- **Text encoder:**
+  - its 36 language layers stream the same way;
+  - the 1.2 GB token-embedding table never leaves disk (`DiskEmbedding` reads only the rows a prompt needs);
+  - the 0.6 GB vision tower is loaded only when a condition image is present.
+  
+  Like the pipeline, Sparrow reads the last decoder layer *before* the final norm.
+- **Transformer:** the ~0.3 GB of non-block weights (`img_in`, `txt_in`, the shared modulation, `norm_out`, `proj_out`) are kept on the GPU during a job. Prefix KV caching (`use_kv_cache`) works unchanged, so steps 2..N recompute only the target-image tokens.
+- **LoRA:** attached unfused, as forward hooks on the target `nn.Linear`s: `y = W x + s · B(A x)` in the activation dtype. That's the same expression as Chameleon's `LoraLinear` and peft's `Linear`, so the base weights can keep streaming untouched. LoRA weights stay on the GPU (≈85 MB for the v5 rank-32 adapter).
+- **VAE:** cast from the F32 checkpoint to BF16. Decode strategy is chosen from a measured cost of ≈7 KB per output pixel, never by provoking OOMs:
+  1. untiled;
+  2. untiled after releasing the resident blocks, which the next job re-pins in about 1 s;
+  3. tiled with the largest tile that fits (512, 384 or 256 px; stride 3/4).
+- **Sampling:** mirrors `QwenImage21Pipeline.__call__`:
+  - the raw chat template, with vision slots right before the prompt;
+  - dropping the system tokens;
+  - the dynamic exponential shift with terminal 0.02;
+  - the `t/1000` timestep;
+  - the scheduler's own Euler step.
+  
+  Defaults are 40 steps and CFG 1, the model's recommended no-guidance setting. CFG > 1 with a negative prompt is supported and runs both branches per block.
+- **Noise:** a CUDA generator by default (the diffusers README and Chameleon use one); `--noise cpu` gives machine-independent noise.
+
+### VRAM tiers
+
+One byte-budget planner, not hard-coded tiers. It runs before each job. The budget is all free VRAM, or `--vram N` GiB, which is also enforced with `set_per_process_memory_fraction` so a big card can emulate a small one. The planner subtracts, in order:
+- a reserve (0.5 GiB);
+- the non-block weights;
+- an activation estimate (`200 KB × tokens + 0.5 MiB × prefix tokens` for the KV cache);
+- streaming slots (3 × 436 MB).
+
+It then pins as many of the 32 DiT blocks (436 MB each) as fit, spread evenly so the remaining disk reads are evenly spaced. If all 32 fit, there are no slots. If the 36 text-encoder layers (386 MB each) also fit after that, they stay resident too. A RAM cache is used automatically when `MemAvailable` exceeds the streamed bytes + 4 GiB.
+
+The `engine.py` and `server.py` options:
+
+| option | meaning |
+|---|---|
+| `--vram auto\|N` | GiB budget (auto = all free VRAM) |
+| `--resident-blocks N` | override: DiT blocks kept on the GPU (0–32) |
+| `--text-encoder auto\|gpu\|stream` | text encoder residency |
+| `--slots N` | GPU buffers for streamed blocks (≥2) |
+| `--ram-cache auto\|on\|off` | keep streamed weights in pinned RAM instead of re-reading disk |
+| `--vae-tiling auto\|on\|off` | decode strategy |
+| `--reserve G` | VRAM headroom (GiB) |
+
+## Measured on Victoria (RTX 3050 Laptop 6 GB, PCIe, NVMe ~5 GB/s with 2 readers, 7.5 GB RAM)
+
+Everything is BF16 with the base model and no CFG, measured 2026-12-09.
+
+| run | plan | s/step | GB read/step | peak alloc | total |
+|---|---|---|---|---|---|
+| 512², 12 steps, t2i | 8 resident | 2.78 | 10.5 | 5.3 GB | 41.5 s |
+| 1024², 40 steps, t2i | 6 resident | 5.40 | 11.3 | 4.6 GB | 230 s |
+| 1024², `--vram 4.5` | 4 resident | 5.43 | 12.2 | 3.8 GB | — |
+| 1024², `--vram 3.5` | 1 resident | 5.44 | 13.5 | 2.6 GB | — |
+| 1024², 0 resident (`--vram 3`) | 0 | 5.48 | 14.0 | 2.6 GB | — |
+| 768², auto | 7 resident | 2.96 | 10.9 | 4.7 GB | — |
+| 2048², auto (one-off check) | 1 resident | 28.8 | 13.5 | 4.3 GB | — |
+| 512² + 512² style ref + v5 LoRA, 20 steps | 6 resident | 2.95 | 11.3 | 5.3 GB | 68 s |
+
+How to read these numbers:
+- **512²:** the disk is the bottleneck (it reads ≈11 GB per step at ≈4 GB/s), so resident blocks help.
+- **1024² and up:** the 3050's compute is the bottleneck, and streaming is hidden completely. **The whole model runs at full speed in 2.6 GB of VRAM** at 1024².
+- **Bigger cards** pin more blocks and stop reading the disk. Tiers above 6 GB are **untested on real hardware**. They use the same planner, and the budget logic was exercised with `--vram` caps on Victoria.
+- **Idle footprint between jobs:** 156 MiB, just the CUDA context. This uses `expandable_segments`, plus clearing the cuBLAS workspaces. Without them, about 0.9 GB stayed reserved, pinned by small long-lived tensors in slot-sized segments.
+- **Text encoding:** ≈5 s per prompt with the encoder streamed (8 s with a reference image). Embeddings are cached per prompt and image within a job (the server clears them between jobs).
+
+## Correctness
+
+`test_equivalence.py` builds a tiny random Qwen-Image-2.1, using the real tokenizer, processor, scheduler and VAE config with 2 DiT blocks and 3 text-encoder layers, and compares Sparrow with the stock `QwenImage21Pipeline` on CUDA. On 2026-12-09, **21 of 21 configurations were bit-exact** (max abs diff 0) for both prompt embeddings and final latents. The configurations covered:
+- KV cache on and off;
+- CFG 1 and CFG 4 with a negative prompt;
+- 0, 1 or all blocks resident;
+- the text encoder streamed or resident;
+- with and without a condition image (vision tower, deepstack and VAE condition latents);
+- with and without a random LoRA on all v5 targets, applied on the stock side with Chameleon's `LoraLinear` formula.
+
+On the full model, a "QWEN IMAGE 2.1" neon-sign prompt renders the text correctly. That is the check that would catch a wrong text-encoder readout, such as reading after the final norm.
+
+## Running
+
+```bash
+# one image (hold the shared GPU lock on Victoria)
+flock /tmp/victoria-gpu.lock /data/projects/sparrow/.venv/bin/python engine.py "prompt" out.png --width 512 --height 512 --steps 20
+# Chameleon style transfer
+python engine.py "qwen_styleref_transfer, Use image 1 as the exact style reference. a barn owl on a fence post" out.png \
+  --image style.png --image-size 512 --lora /data/projects/sparrow/loras/qwen_image21_style_lora_v5_step800.safetensors \
+  --width 512 --height 512 --steps 20 --seed 1234
+# server (systemd user unit `sparrow` on Victoria, port 7860, Bearer key in /data/projects/sparrow/api-keys.txt)
+python client.py "prompt" out.png --width 512 --height 512 --steps 20 --ref style.png --lora qwen_image21_style_lora_v5_step800 --key-file KEYFILE
+```
+
+The server API (`/sdcpp/v1/img_gen`) is `prompt`, `negative_prompt`, `width`, `height`, `seed` and `sample_params.{sample_steps, guidance.txt_cfg}`, plus:
+- `ref_images`: base64 list, center-fit to `ref_size`, 512 by default;
+- `init_image`: the edit or restyle source, which goes first as image 1;
+- `lora`: `{name, scale}`, a file stem from the `--loras` folder.
+
+It also has `GET /health` and `/sdcpp/v1/capabilities`. A job holds `/tmp/victoria-gpu.lock` only while it runs, and the server refuses jobs while another CUDA program is active.
+
+## Setup on Victoria
+
+- Weights: `/data/projects/sparrow/Qwen-Image-2.1`, `Qwen/Qwen-Image-2.1` @ `d26bb61231c349cf6b7896fa83353113880e1ba3`, with every LFS file SHA-256-verified (`sha256-verified.txt`). They were downloaded with `pdl.sh`, 8 parallel ranged curl connections: about 8–11 MB/s, where Xet stalled.
+- Venv: `/data/projects/sparrow/.venv` reuses the Z-Image stream venv's packages through a `.pth` file (torch 2.13.0+cu130, diffusers git `85c9fa4`, transformers 5.19.0) and adds `torchvision 0.28.0+cu130` for the Qwen3-VL processor.
+- Code: `/data/projects/sparrow/server` is an rsync copy of this folder; the launcher is `start-sparrow.sh`.
+
+## Limits and next steps
+
+- Only the Euler sampler, as the pipeline uses; no previews during sampling.
+- Planner constants (`ACT_PER_TOKEN`, `VAE_PER_PX`) were measured on one GPU. Bigger cards and other attention backends may need retuning.
+- CFG > 1 doubles the per-step disk reads when blocks are streamed.
+- Not yet tried:
+  - a pinned-RAM cache on a machine with ≥32 GB of RAM, which would remove the disk from the loop at 512²;
+  - `torch.compile` with the flex-attention processor.
