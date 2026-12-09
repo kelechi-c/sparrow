@@ -168,7 +168,7 @@ class Streamer:
     run(order) yields groups in order with their weights bound, loading ahead in a thread.
     """
 
-    def __init__(self, groups, slots=3, staging=2):
+    def __init__(self, groups, slots=2, staging=2):
         self.groups = list(groups)
         self.size = max(g.size for g in self.groups)
         self.copy_stream = torch.cuda.Stream()
@@ -178,18 +178,17 @@ class Streamer:
         self.staging, self.slots = [], []
         self.next_staging = 0
         self.resident = {}
+        self.want_resident = set()
+        self.want_ram_cache = set()
         self.read_s = self.wait_s = 0.0
         self.bytes_read = 0
 
     # -- buffers --------------------------------------------------------------------------------
 
-    def _ensure_buffers(self):
-        streamed = [g for g in self.groups if g not in self.resident]
-        if not streamed:
-            return
-        if not self.slots:
+    def _ensure_buffers(self, need_slots=True, need_staging=True):
+        if need_slots and not self.slots:
             self.slots = [torch.empty(self.size, dtype=torch.uint8, device=DEV) for _ in range(self.n_slots)]
-        if not self.staging and any(g.cached is None for g in streamed):
+        if need_staging and not self.staging:
             self.staging = [[torch.empty(self.staging_size, dtype=torch.uint8, pin_memory=True), None]
                             for _ in range(self.n_staging)]
 
@@ -197,6 +196,15 @@ class Streamer:
         """Give the slot and staging memory back (residents stay)."""
         self.slots = []
         self.staging = []
+
+    @torch.inference_mode()
+    def _copy_to_gpu(self, group, src, gpu, after=None):
+        with torch.cuda.stream(self.copy_stream):
+            if after is not None:  # don't overwrite weights that are still in use
+                self.copy_stream.wait_event(after)
+            for s, d, n in group.copies:
+                gpu[d:d + n].copy_(src[s:s + n], non_blocking=True)
+            return self.copy_stream.record_event()
 
     @torch.inference_mode()
     def upload(self, group, gpu, after=None):
@@ -216,12 +224,7 @@ class Streamer:
             self.read_s += time.perf_counter() - t
             self.bytes_read += group.staging_size
             src = entry[0]
-        with torch.cuda.stream(self.copy_stream):
-            if after is not None:  # don't overwrite weights that are still in use
-                self.copy_stream.wait_event(after)
-            for s, d, n in group.copies:
-                gpu[d:d + n].copy_(src[s:s + n], non_blocking=True)
-            event = self.copy_stream.record_event()
+        event = self._copy_to_gpu(group, src, gpu, after)
         if entry is not None:
             entry[1] = event
         return event
@@ -239,6 +242,7 @@ class Streamer:
         for g in self.resident:
             g.unbind()
         self.resident.clear()
+        self.want_resident.clear()
 
     def cache_in_ram(self, groups):
         """Read groups once into pinned RAM, so later uploads skip the disk."""
@@ -251,56 +255,206 @@ class Streamer:
     def drop_ram_cache(self):
         for g in self.groups:
             g.cached = None
+        self.want_ram_cache.clear()
 
     # -- streaming ------------------------------------------------------------------------------
 
     def run(self, order, stop=lambda: False):
         """Yield each group in order, with its weights bound and ready. All of a group's work must
-        be queued before asking for the next one; the previous slot is recycled at that point."""
-        self._ensure_buffers()
-        streamed = [g for g in order if g not in self.resident]
-        free, ready = queue.Queue(), queue.Queue()
-        quit_ = threading.Event()
-        for slot in self.slots:
-            free.put((slot, None))
+        be queued before asking for the next one; the previous slot is recycled at that point.
 
-        def loader():
-            try:
-                for group in streamed:
-                    slot, last_use = free.get()
-                    if slot is None or quit_.is_set():
-                        return
-                    ready.put((slot, self.upload(group, slot, last_use)))
-            except BaseException as e:  # hand it to the main thread
-                ready.put((None, e))
+        Uses a two-stage pipeline:
+          1. Disk reader fills pinned staging buffers (or populates inline RAM cache) without waiting
+             for GPU slots.
+          2. H2D uploader copies from staging or pinned RAM cache into GPU slots (or dedicated
+             resident buffers for inline pinning).
+        """
+        known_res = set(self.resident)
+        known_ram = {g for g in self.groups if g.cached is not None}
+        main_plan = []   # (kind, group): kind in ("resident", "pin", "slot")
+        disk_jobs = []   # (group, mode): mode in ("staging", "ram_cache")
+        h2d_jobs = []    # (group, kind, from_disk): kind in ("pin", "slot")
+        streamed_groups = set()
+        need_slots = False
+        need_staging = False
 
-        thread = threading.Thread(target=loader, daemon=True)
-        thread.start()
-        compute = torch.cuda.current_stream()
-        try:
-            for group in order:
+        for group in order:
+            if group in known_res:
+                main_plan.append(("resident", group))
+            elif group in self.want_resident:
+                known_res.add(group)
+                from_disk = group not in known_ram
+                main_plan.append(("pin", group))
+                h2d_jobs.append((group, "pin", from_disk))
+                if from_disk:
+                    disk_jobs.append((group, "staging"))
+                    need_staging = True
+            elif group in known_ram:
+                need_slots = True
+                streamed_groups.add(group)
+                main_plan.append(("slot", group))
+                h2d_jobs.append((group, "slot", False))
+            elif group in self.want_ram_cache:
+                known_ram.add(group)
+                need_slots = True
+                streamed_groups.add(group)
+                main_plan.append(("slot", group))
+                h2d_jobs.append((group, "slot", True))
+                disk_jobs.append((group, "ram_cache"))
+            else:
+                need_slots = True
+                need_staging = True
+                streamed_groups.add(group)
+                main_plan.append(("slot", group))
+                h2d_jobs.append((group, "slot", True))
+                disk_jobs.append((group, "staging"))
+
+        if not h2d_jobs:
+            for _, group in main_plan:
                 if stop():
                     raise Cancelled
-                if group in self.resident:
+                yield group
+            return
+
+        compute = torch.cuda.current_stream()
+        self._ensure_buffers(need_slots=need_slots, need_staging=need_staging)
+        pin_bufs = {g: torch.empty(g.size, dtype=torch.uint8, device=DEV)
+                    for g, kind, _ in h2d_jobs if kind == "pin"}
+        init_evt = compute.record_event()
+        staging_free = queue.Queue()
+        for entry in self.staging:
+            staging_free.put((entry[0], entry[1]))
+            entry[1] = None
+        disk_q = queue.Queue(maxsize=max(2, self.n_staging + 2))
+        slot_free = queue.Queue()
+        for slot in self.slots:
+            slot_free.put((slot, init_evt))
+        gpu_ready = queue.Queue()
+        quit_ = threading.Event()
+
+        def put_disk(item):
+            while not quit_.is_set():
+                try:
+                    disk_q.put(item, timeout=0.05)
+                    return True
+                except queue.Full:
+                    pass
+            return False
+
+        def disk_reader():
+            try:
+                for group, mode in disk_jobs:
+                    if quit_.is_set():
+                        return
+                    if mode == "ram_cache":
+                        try:
+                            buf = torch.empty(group.staging_size, dtype=torch.uint8, pin_memory=True)
+                            is_staging = False
+                        except (RuntimeError, MemoryError):
+                            if not self.staging:
+                                self._ensure_buffers(need_slots=False, need_staging=True)
+                                for entry in self.staging:
+                                    staging_free.put((entry[0], None))
+                            buf, last_copy = staging_free.get()
+                            if buf is None or quit_.is_set():
+                                return
+                            if last_copy is not None:
+                                last_copy.synchronize()
+                            is_staging = True
+                    else:
+                        buf, last_copy = staging_free.get()
+                        if buf is None or quit_.is_set():
+                            return
+                        if last_copy is not None:
+                            last_copy.synchronize()
+                        is_staging = True
+                    t = time.perf_counter()
+                    group.read(self.pool, buf)
+                    self.read_s += time.perf_counter() - t
+                    self.bytes_read += group.staging_size
+                    if not is_staging:
+                        group.cached = buf
+                    if not put_disk((buf, is_staging)):
+                        return
+            except BaseException as e:
+                put_disk((None, e))
+
+        def h2d_uploader():
+            try:
+                for group, kind, from_disk in h2d_jobs:
+                    if quit_.is_set():
+                        return
+                    if from_disk:
+                        src, is_staging = disk_q.get()
+                        if src is None:
+                            if is_staging is not None:
+                                gpu_ready.put((None, is_staging))
+                            return
+                    else:
+                        src, is_staging = group.cached, False
+                    if kind == "pin":
+                        gpu, last_use = pin_bufs[group], init_evt
+                    else:
+                        gpu, last_use = slot_free.get()
+                        if gpu is None or quit_.is_set():
+                            return
+                    if src is None:
+                        # Fallback only if inline ram_cache allocation failed on an earlier pass
+                        event = self.upload(group, gpu, last_use)
+                    else:
+                        event = self._copy_to_gpu(group, src, gpu, last_use)
+                    if is_staging:
+                        staging_free.put((src, event))
+                    gpu_ready.put((gpu, event))
+            except BaseException as e:
+                gpu_ready.put((None, e))
+
+        t_disk = threading.Thread(target=disk_reader, daemon=True) if disk_jobs else None
+        t_h2d = threading.Thread(target=h2d_uploader, daemon=True)
+        if t_disk is not None:
+            t_disk.start()
+        t_h2d.start()
+        try:
+            for kind, group in main_plan:
+                if stop():
+                    raise Cancelled
+                if kind == "resident":
                     yield group
                     continue
                 t = time.perf_counter()
-                slot, event = ready.get()
+                gpu, event = gpu_ready.get()
                 self.wait_s += time.perf_counter() - t
-                if slot is None:
+                if gpu is None:
                     raise event
                 compute.wait_event(event)
-                group.bind(slot)
-                yield group
-                free.put((slot, compute.record_event()))
+                group.bind(gpu)
+                if kind == "pin":
+                    self.resident[group] = gpu
+                    yield group
+                else:
+                    yield group
+                    slot_free.put((gpu, compute.record_event()))
         finally:
             quit_.set()
-            free.put((None, None))
-            thread.join()
+            staging_free.put((None, None))
+            slot_free.put((None, None))
+            while not disk_q.empty():
+                try:
+                    disk_q.get_nowait()
+                except queue.Empty:
+                    break
+            try:
+                disk_q.put_nowait((None, None))
+            except queue.Full:
+                pass
+            if t_disk is not None:
+                t_disk.join()
+            t_h2d.join()
             self.copy_stream.synchronize()
             compute.synchronize()
-            for group in set(streamed):
-                group.unbind()
+            for group in streamed_groups:
+                if group not in self.resident:
+                    group.unbind()
 
     def close(self):
         torch.cuda.synchronize()

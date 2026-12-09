@@ -120,7 +120,7 @@ class Options:
     vram: float | None = None          # GiB the engine may use; None = all free VRAM
     resident_blocks: int | None = None  # DiT blocks kept on the GPU (0-32)
     text_encoder: str = "auto"          # "gpu" (kept resident) | "stream" | "auto"
-    slots: int = 3                      # GPU slots for streamed blocks (>= 2)
+    slots: int = 2                      # GPU slots for streamed blocks (>= 2)
     ram_cache: str = "auto"             # "on" | "off" | "auto": keep streamed weights in pinned RAM
     vae_tiling: str = "auto"            # "on" | "off" | "auto" (try untiled, fall back to tiled on OOM)
     reserve_gib: float = RESERVE / GIB
@@ -135,6 +135,7 @@ class Plan:
     ram_cache: bool
     vae_tiling: str
     est_peak: int
+    ram_cache_blocks: int = 0
 
     def describe(self):
         d = asdict(self)
@@ -227,9 +228,10 @@ class Engine:
         o = self.opt
         budget = self.budget()
         reserve = int(o.reserve_gib * GIB)
+        lora_bytes = sum(t.nbytes for t in self.lora_tensors)
         act = tokens * ACT_PER_TOKEN + prefix_tokens * KV_PER_PREFIX_TOKEN
         n = len(self.blocks)
-        room = budget - reserve - self.small_bytes - act
+        room = budget - reserve - self.small_bytes - lora_bytes - act
         if o.resident_blocks is not None:
             resident = max(0, min(n, o.resident_blocks))
         elif room >= n * self.block_bytes:
@@ -237,7 +239,7 @@ class Engine:
         else:
             resident = max(0, min(n, (room - o.slots * self.block_bytes) // self.block_bytes))
         slots_bytes = 0 if resident == n else o.slots * self.block_bytes
-        dit_peak = self.small_bytes + resident * self.block_bytes + slots_bytes + act
+        dit_peak = self.small_bytes + lora_bytes + resident * self.block_bytes + slots_bytes + act
         te_all = len(self.te_groups) * self.te_layer_bytes
         if o.text_encoder in ("gpu", "stream"):
             te = o.text_encoder
@@ -245,39 +247,63 @@ class Engine:
             te = "gpu" if budget - reserve - dit_peak >= te_all else "stream"
         if room < (0 if resident == n else o.slots * self.block_bytes) and o.resident_blocks is None:
             log(f"warning: the VRAM budget ({budget / GIB:.2f} GiB) looks too small for this size; trying anyway")
-        streamed_bytes = (n - resident) * self.blocks[0].staging_size + (
-            len(self.te_groups) * self.te_groups[0].staging_size if te == "stream" else 0)
+        non_res = n - resident
+        blk_staging = self.blocks[0].staging_size
+        already_ram = (sum(g.cached.nbytes for g in self.blocks if g.cached is not None) +
+                       sum(g.cached.nbytes for g in self.te_groups if g.cached is not None))
+        avail = mem_available() + already_ram
+        ram_reserve = int(1.75 * GIB)
         if o.ram_cache == "on":
-            ram = True
-        elif o.ram_cache == "off":
-            ram = False
+            ram_blocks = non_res
+        elif o.ram_cache == "off" or non_res == 0:
+            ram_blocks = 0
         else:
-            ram = streamed_bytes > 0 and mem_available() > streamed_bytes + 4 * GIB
+            if avail > non_res * blk_staging + ram_reserve:
+                ram_blocks = non_res
+            else:
+                # Leave room for 2 disk staging buffers + OS/VAE headroom; cache as many blocks as fit
+                staging_bytes = 2 * blk_staging
+                ram_blocks = max(0, min(non_res, (avail - staging_bytes - ram_reserve) // blk_staging))
         te_peak = te_all if te == "gpu" else 0
-        return Plan(budget, int(resident), te, o.slots, ram, o.vae_tiling, dit_peak + te_peak)
+        return Plan(budget, int(resident), te, o.slots, ram_blocks > 0, o.vae_tiling, dit_peak + te_peak, int(ram_blocks))
 
     def apply_plan(self, plan):
-        """Pin or unpin weights to match a plan. Cheap when nothing changes."""
+        """Configure resident and RAM-cached block sets. Pinning and RAM caching happen inline on
+        the first denoising pass so there is no extra pre-pass disk stall."""
         s = self.dit_streamer
-        want = set(self.blocks[i * len(self.blocks) // plan.resident_blocks] for i in range(plan.resident_blocks)) \
-            if plan.resident_blocks else set()
-        if set(s.resident) != want:
+        n = len(self.blocks)
+        res_idx = {i * n // plan.resident_blocks for i in range(plan.resident_blocks)} if plan.resident_blocks else set()
+        want_res = {self.blocks[i] for i in res_idx}
+        if not set(s.resident).issubset(want_res):
             s.unpin_all()
             torch.cuda.empty_cache()
-            for g in self.blocks:  # spread out, so the disk reads are evenly spaced
-                if g in want:
-                    s.pin(g)
+        s.want_resident = want_res
+
+        rem = [i for i in range(n) if i not in res_idx]
+        ram_n = min(plan.ram_cache_blocks, len(rem))
+        ram_idx = {rem[i * len(rem) // ram_n] for i in range(ram_n)} if ram_n else set()
+        want_ram = {self.blocks[i] for i in ram_idx}
+        for g in self.blocks:
+            if g.cached is not None and g not in want_ram:
+                g.cached = None
+        s.want_ram_cache = want_ram
+
         ts = self.te_streamer
         if plan.text_encoder == "gpu":
-            for g in self.te_groups:
-                ts.pin(g)
-        elif ts.resident:
-            ts.unpin_all()
-        for st, groups in ((s, self.blocks), (ts, self.te_groups)):
-            if plan.ram_cache:
-                st.cache_in_ram([g for g in groups if g not in st.resident])
-            else:
-                st.drop_ram_cache()
+            ts.want_resident = set(self.te_groups)
+        else:
+            if ts.resident:
+                ts.unpin_all()
+            ts.want_resident = set()
+        # Cache TE layers in RAM only when all DiT blocks AND all TE layers fit comfortably
+        te_bytes = len(self.te_groups) * self.te_groups[0].staging_size
+        dit_ram_bytes = ram_n * self.blocks[0].staging_size
+        if plan.text_encoder == "stream" and (
+                self.opt.ram_cache == "on" or
+                (self.opt.ram_cache == "auto" and ram_n == len(rem) and mem_available() > dit_ram_bytes + te_bytes + 4 * GIB)):
+            ts.want_ram_cache = set(self.te_groups)
+        else:
+            ts.drop_ram_cache()
         self.plan = plan
 
     # ------------------------------------------------------------------ text
@@ -319,6 +345,7 @@ class Engine:
         finally:
             feed.close()
             self.te_streamer.free_slots()
+            torch.accelerator.empty_host_cache()
             if images:
                 self._visual("meta")
         emb = out[0, self.drop_idx:].clone()
@@ -429,6 +456,7 @@ class Engine:
         finally:
             feed.close()
             s.free_slots()
+            torch.accelerator.empty_host_cache()
         n = len(timesteps)
         return latents, {"step_s": round((time.perf_counter() - started) / n, 2),
                          "disk_read_s_per_step": round(s.read_s / n, 2),
@@ -571,7 +599,7 @@ def add_options(p):
                    help="GiB of VRAM to use: 'auto' (all free VRAM) or a number, e.g. 6, 8, 12, 16, 24")
     p.add_argument("--resident-blocks", type=int, default=None, help="DiT blocks kept on the GPU (0-32); default: planner")
     p.add_argument("--text-encoder", choices=("auto", "gpu", "stream"), default="auto")
-    p.add_argument("--slots", type=int, default=3, help="GPU buffers for streamed blocks (>= 2)")
+    p.add_argument("--slots", type=int, default=2, help="GPU buffers for streamed blocks (>= 2)")
     p.add_argument("--ram-cache", choices=("auto", "on", "off"), default="auto",
                    help="keep streamed weights in pinned host RAM instead of re-reading the disk")
     p.add_argument("--vae-tiling", choices=("auto", "on", "off"), default="auto")

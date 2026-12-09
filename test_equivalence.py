@@ -76,8 +76,8 @@ def stock(use_kv, cfg_scale, images=()):
     return emb[0], out
 
 
-def ours(resident, te_mode, use_kv, cfg_scale, images=(), lora=None):
-    eng = qe.Engine(tmp, qe.Options(resident_blocks=resident, text_encoder=te_mode, ram_cache="off"))
+def ours(resident, te_mode, use_kv, cfg_scale, images=(), lora=None, ram_cache="off"):
+    eng = qe.Engine(tmp, qe.Options(resident_blocks=resident, text_encoder=te_mode, ram_cache=ram_cache))
     if lora:
         eng.load_lora(lora)
     eng.h16, eng.w16 = Hh // 16, W // 16
@@ -151,13 +151,13 @@ for use_kv, cfg_scale, images, with_lora in cases:
     ref_emb, ref_lat = stock(use_kv, cfg_scale, images)
     if with_lora:
         set_lora(False)
-    for resident, te_mode in ((0, "stream"), (1, "stream"), (2, "gpu")):
-        emb, lat = ours(resident, te_mode, use_kv, cfg_scale, images, tmp / "lora.safetensors" if with_lora else None)
+    for resident, te_mode, ram_cache in ((0, "stream", "off"), (1, "stream", "off"), (1, "stream", "on"), (2, "gpu", "off")):
+        emb, lat = ours(resident, te_mode, use_kv, cfg_scale, images, tmp / "lora.safetensors" if with_lora else None, ram_cache)
         de = (emb.float() - ref_emb.float()).abs().max().item()
         dl = (lat.float() - ref_lat.float()).abs().max().item()
         ok = de == 0 and dl == 0
         fails += not ok
         print(f"kv={use_kv!s:5} cfg={cfg_scale:3} img={len(images)} lora={with_lora!s:5} resident={resident} "
-              f"te={te_mode:6} emb maxdiff={de:.3g} latents maxdiff={dl:.3g} {'EXACT' if ok else 'DIFF'}", flush=True)
+              f"te={te_mode:6} ram={ram_cache:3} emb maxdiff={de:.3g} latents maxdiff={dl:.3g} {'EXACT' if ok else 'DIFF'}", flush=True)
 shutil.rmtree(tmp)
 print("ALL EXACT" if not fails else f"{fails} configs differ")
