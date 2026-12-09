@@ -31,7 +31,7 @@ import torch
 from diffusers import AutoencoderKLQwenImage21, FlowMatchEulerDiscreteScheduler, QwenImage21Transformer2DModel
 from diffusers.image_processor import VaeImageProcessor
 from diffusers.models.transformers.transformer_qwenimage21 import (
-    QwenImage21KVCache, QwenImage21Rope, QwenImage21TemporalTimesteps)
+    QwenImage21KVCache, QwenImage21Rope, QwenImage21TemporalTimesteps, _qwenimage21_prefix_segments)
 from diffusers.pipelines.qwenimage21.pipeline_qwenimage21 import calculate_shift, retrieve_timesteps
 from diffusers.utils.torch_utils import randn_tensor
 from transformers import AutoConfig, AutoProcessor
@@ -432,6 +432,51 @@ class Engine:
 
     # ------------------------------------------------------------------ sampling
 
+    def _dit_cfg_step(self, x, timestep, branches, img_shapes, kv_mode, target_len):
+        """Run all CFG branches through each streamed block while its weights are bound, halving
+        disk reads compared to calling self.dit() once per branch. Bit-identical to sequential calls."""
+        dit = self.dit
+        hs = dit.img_in(x)
+        ts = timestep.to(hs.dtype)
+        if dit.config.causal_condition:
+            ts = torch.cat([ts, ts.new_zeros(1)], dim=0)
+        temb = dit.time_text_embed(ts, hs)
+        modulation = dit.modulation(temb)
+        target_tokens = math.prod(img_shapes[0][-1])
+        states = []
+        for emb, mask, cache in branches:
+            ehs = dit.txt_in(emb)
+            repeats = torch.where(mask, 4, 1)[0]
+            image_pad_mask = torch.repeat_interleave(mask[0], repeats)
+            jhs = torch.cat([ehs, ehs.new_zeros(1, target_tokens // 4, ehs.shape[2])], dim=1)
+            jhs = jhs.repeat_interleave(repeats, dim=1)
+            jhs[:, image_pad_mask] = hs
+            rot = dit.pos_embed(img_shapes[0], image_pad_mask, device=hs.device)
+            image_ids, target_mask = dit.build_token_metadata(image_pad_mask, img_shapes[0])
+            mod_mask = target_mask if dit.config.causal_condition else None
+            prefix_len = int((~target_mask).sum())
+            if kv_mode == "cached":
+                jhs = jhs[:, prefix_len:]
+                rot = rot[prefix_len:]
+                mod_mask = mod_mask[prefix_len:]
+                write_slice = None
+                segments = None
+            else:
+                segments = _qwenimage21_prefix_segments(image_ids, prefix_len)
+                write_slice = slice(0, prefix_len) if kv_mode == "extract" else None
+            states.append([jhs, rot, mod_mask, cache, write_slice, segments])
+        for idx, block in enumerate(dit.transformer_blocks):
+            group = next(block.feed)
+            if group.module is not block.inner:
+                raise RuntimeError("streaming order is out of step with the model's forward")
+            for st in states:
+                layer_cache = st[3].get_layer(idx) if st[3] is not None else None
+                st[0] = block.inner(
+                    hidden_states=st[0], modulation=modulation, rotary_emb=st[1],
+                    attention_mask=None, target_token_mask=st[2], layer_cache=layer_cache,
+                    kv_cache_mode=kv_mode, cache_write_slice=st[4], segments=st[5], key_valid=None)
+        return [dit.proj_out(dit.norm_out(st[0], temb, st[2]))[:, -target_len:] for st in states]
+
     @torch.inference_mode()
     def denoise(self, conds, latents, steps, cfg, use_kv_cache, on_step, stop, refs=None, ref_shapes=()):
         """conds: [cond] or [cond, negative], each (states (T, 4096), image-slot mask (T,)).
@@ -449,7 +494,7 @@ class Engine:
             cache = QwenImage21KVCache(len(self.blocks)) if use_kv_cache else None
             branches.append((emb[None], mask, cache))
         img_shapes = [[*[(1, h, w) for h, w in ref_shapes], (1, self.h16, self.w16)]]
-        order = self.blocks * (len(branches) * steps)
+        order = self.blocks * steps
         s = self.dit_streamer
         s.read_s = s.wait_s = 0.0
         s.bytes_read = 0
@@ -461,14 +506,16 @@ class Engine:
             for i, t in enumerate(timesteps):
                 kv_mode = ("extract" if i == 0 else "cached") if use_kv_cache else None
                 timestep = t.expand(1).to(latents.dtype)
-                preds = []
                 x = latents if refs is None else torch.cat([refs, latents], dim=1)
-                for emb, mask, cache in branches:
+                if len(branches) == 1:
+                    emb, mask, cache = branches[0]
                     out = self.dit(hidden_states=x, timestep=timestep / 1000, encoder_hidden_states=emb,
                                    encoder_hidden_states_mask=None, img_shapes=img_shapes, img_mask=mask,
                                    kv_cache=cache, kv_cache_mode=kv_mode, return_dict=False)[0]
-                    preds.append(out[:, -L:])
-                pred = preds[0] if len(preds) == 1 else preds[1] + cfg * (preds[0] - preds[1])
+                    pred = out[:, -L:]
+                else:
+                    preds = self._dit_cfg_step(x, timestep / 1000, branches, img_shapes, kv_mode, L)
+                    pred = preds[1] + cfg * (preds[0] - preds[1])
                 latents = sc.step(pred, t, latents, return_dict=False)[0]
                 on_step(i + 1, steps)
         finally:
@@ -560,7 +607,7 @@ class Engine:
                     self.vae.to("cpu")
                 torch.cuda.empty_cache()
             prefix = max(c[0].shape[0] for c in conds) + sum(h * w for h, w in ref_shapes) * 3 // 4
-            plan = self.make_plan(self.h16 * self.w16 + prefix, prefix)
+            plan = self.make_plan(self.h16 * self.w16 + prefix, prefix * len(conds))
             self.apply_plan(plan)
             t1 = time.perf_counter()
             gen = torch.Generator(DEV if noise == "cuda" else "cpu").manual_seed(seed)
